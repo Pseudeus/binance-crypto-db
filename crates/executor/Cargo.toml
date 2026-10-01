@@ -25,3 +25,4 @@ teloxide = { workspace = true }
 anyhow = { workspace = true }
 futures-util = { workspace = true }
 uuid = { workspace = true }
+mimalloc = "0.1.52"

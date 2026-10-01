@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use tokio::{sync::mpsc, task::JoinHandle};
+pub use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,6 +56,17 @@ pub trait Actor: Send + Sync {
         supervisor_tx: mpsc::Sender<ControlMessage>,
     ) -> BoxFuture<'_, anyhow::Result<()>>;
 
+    /// Main loop of the actor with explicit cancellation token support.
+    ///
+    /// Default implementation delegates to `run` for backward compatibility.
+    fn run_with_token(
+        &mut self,
+        supervisor_tx: mpsc::Sender<ControlMessage>,
+        _cancellation_token: CancellationToken,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.run(supervisor_tx)
+    }
+
     fn spawn_heartbeat(&self, supervisor_tx: mpsc::Sender<ControlMessage>) -> JoinHandle<()> {
         let id = self.id();
         tokio::spawn(async move {
@@ -69,5 +81,30 @@ pub trait Actor: Send + Sync {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_cancellation_token_hierarchy() {
+        let root_token = CancellationToken::new();
+        let child_token = root_token.child_token();
+
+        assert!(!child_token.is_cancelled());
+        root_token.cancel();
+        assert!(child_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn test_child_cancellation_isolation() {
+        let root_token = CancellationToken::new();
+        let child_token = root_token.child_token();
+
+        child_token.cancel();
+        assert!(child_token.is_cancelled());
+        assert!(!root_token.is_cancelled(), "Parent should not be cancelled by child");
     }
 }

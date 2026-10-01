@@ -1,14 +1,14 @@
 use dotenvy::dotenv;
+use mimalloc::MiMalloc;
 use std::{env, sync::Arc};
 use storage::db::DbWriterHandle;
 use tokio::sync::broadcast;
-use tracing::debug;
+use tracing::{debug, error, info};
 
 use common::actors::ActorType;
 use common::logger;
 use market_data::services::futures_stream_service::FuturesStreamActor;
 use market_data::services::public_stream_service::PublicStreamActor;
-use market_data::services::user_stream_service::UserStreamActor;
 use storage::actors::storage_actor::StorageActor;
 
 use crate::actors::supervisor::Supervisor;
@@ -23,6 +23,9 @@ const SYMBOLS: &[&str; 15] = &[
     "dogeusdt", "shibusdt", "pepeusdt", "wifiusdt", "bonkusdt", // Macro (3)
     "xrpusdt", "adausdt", "dotusdt",
 ];
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -118,5 +121,14 @@ async fn main() -> anyhow::Result<()> {
     );
 
     supervisor.start().await;
+    drop(supervisor);
+
+    info!("Supervisor stopped. Awaiting DbWriter persistence completion and WAL truncation...");
+    if let Err(e) = db_writer.join() {
+        error!("Error joining DbWriter thread: {:?}", e);
+    } else {
+        info!("DbWriter thread joined cleanly. Database persistence complete.");
+    }
+    info!("Graceful shutdown complete. Exiting.");
     Ok(())
 }

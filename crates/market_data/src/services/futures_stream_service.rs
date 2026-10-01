@@ -78,6 +78,14 @@ impl Actor for FuturesStreamActor {
         &mut self,
         supervisor_tx: mpsc::Sender<ControlMessage>,
     ) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.run_with_token(supervisor_tx, common::actors::CancellationToken::new())
+    }
+
+    fn run_with_token(
+        &mut self,
+        supervisor_tx: mpsc::Sender<ControlMessage>,
+        cancellation_token: common::actors::CancellationToken,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
         let _heartbeat_handle = self.spawn_heartbeat(supervisor_tx.clone());
 
         let fstreams: Vec<String> = self
@@ -91,42 +99,95 @@ impl Actor for FuturesStreamActor {
         info!("FuturesStreamActor connecting to: {}", furl);
 
         Box::pin(async move {
-            loop {
-                match tokio_tungstenite::connect_async(&furl).await {
-                    Ok((ws_stream, _)) => {
-                        let (mut _write, mut read) = ws_stream.split();
+            use futures_util::SinkExt;
 
-                        while let Some(msg) = read.next().await {
-                            match msg {
-                                Ok(Message::Text(ref text)) => {
-                                    match Self::parse_websocket_message(text) {
-                                        Ok(event) => {
-                                            let _ = self.market_tx.send(Arc::new(event));
+            loop {
+                if cancellation_token.is_cancelled() {
+                    info!("FuturesStreamActor exiting: cancellation requested");
+                    break;
+                }
+
+                tokio::select! {
+                    _ = cancellation_token.cancelled() => {
+                        info!("FuturesStreamActor cancelled while connecting.");
+                        break;
+                    }
+                    connect_res = tokio_tungstenite::connect_async(&furl) => {
+                        match connect_res {
+                            Ok((ws_stream, _)) => {
+                                let (mut write, mut read) = ws_stream.split();
+
+                                loop {
+                                    tokio::select! {
+                                        _ = cancellation_token.cancelled() => {
+                                            info!("FuturesStreamActor shutting down: sending WebSocket Close frame...");
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(1500),
+                                                write.send(Message::Close(None)),
+                                            ).await;
+                                            return Ok(());
                                         }
-                                        Err(e) => {
-                                            warn!("Parse error in FuturesStreamActor: {}", e);
-                                            continue;
+                                        msg = read.next() => {
+                                            match msg {
+                                                Some(Ok(Message::Text(ref text))) => {
+                                                    match Self::parse_websocket_message(text) {
+                                                        Ok(event) => {
+                                                            let _ = self.market_tx.send(Arc::new(event));
+                                                        }
+                                                        Err(e) => {
+                                                            warn!("Parse error in FuturesStreamActor: {}", e);
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
+                                                Some(Ok(Message::Close(_))) => break,
+                                                Some(Err(e)) => {
+                                                    error!("WebSocket error in FuturesStreamActor: {}", e);
+                                                    break;
+                                                }
+                                                None => break,
+                                                _ => continue,
+                                            }
                                         }
                                     }
                                 }
-                                Ok(Message::Close(_)) => break,
-                                Err(e) => {
-                                    error!("WebSocket error in FuturesStreamActor: {}", e);
-                                    break;
+                            }
+                            Err(e) => {
+                                error!(
+                                    "FuturesStreamActor connection failed: {}. Retrying in 5s...",
+                                    e
+                                );
+                                tokio::select! {
+                                    _ = cancellation_token.cancelled() => {
+                                        info!("FuturesStreamActor cancelled during reconnect delay.");
+                                        break;
+                                    }
+                                    _ = time::sleep(Duration::from_secs(5)) => {}
                                 }
-                                _ => continue,
                             }
                         }
                     }
-                    Err(e) => {
-                        error!(
-                            "FuturesStreamActor connection failed: {}. Retrying in 5s...",
-                            e
-                        );
-                        time::sleep(Duration::from_secs(5)).await;
-                    }
                 }
             }
+            Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::actors::CancellationToken;
+
+    #[tokio::test]
+    async fn test_futures_stream_actor_exits_on_cancellation() {
+        let (market_tx, _) = tokio::sync::broadcast::channel(10);
+        let mut actor = FuturesStreamActor::new(&["btcusdt"], market_tx);
+        let cancel = CancellationToken::new();
+        cancel.cancel(); // Pre-cancel
+
+        let (supervisor_tx, _) = tokio::sync::mpsc::channel(1);
+        let res = actor.run_with_token(supervisor_tx, cancel).await;
+        assert!(res.is_ok(), "Actor should exit Ok(()) on cancellation");
     }
 }
