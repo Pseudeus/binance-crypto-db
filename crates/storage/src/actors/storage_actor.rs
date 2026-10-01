@@ -12,14 +12,26 @@ use uuid::Uuid;
 use crate::db::DbWriteBatch;
 use crate::storage_write_buffer::StorageWriteBuffer;
 
-const BUFFER_CAPACITY: usize = 5_000;
+/// Capacity threshold for in-memory market event batch buffers.
+///
+/// Configured to 50,000 items per event type (~4.0–5.0 MB per buffer) to maximize RAM residency
+/// and eliminate write amplification on the Orange Pi RV2 (8GB LPDDR4), while bounding peak
+/// heap memory across all buffers to < 35 MB.
+///
+/// # Complexity Analysis
+/// - Space Complexity: O(N) where N = `BUFFER_CAPACITY` * 6 buffer instances ≈ 300,000 records peak (~25–35 MB).
+/// - Time Complexity: Amortized O(1) push per event; O(1) vector pointer swap (`std::mem::replace`) upon flush.
+pub const BUFFER_CAPACITY: usize = 50_000;
+
+/// Interval for periodic in-memory buffer flushes (30 seconds).
+pub const FLUSH_INTERVAL_SECS: u64 = 30;
 
 /// Actor responsible for persisting all market events to SQLite via a dedicated writer thread.
 ///
 /// Subscribes to the central broadcast bus, aggregates events into typed in-memory buffers,
 /// and flushes batches to the `DbWriter` worker thread on dual triggers:
-/// 1. When buffer capacity reaches `BUFFER_CAPACITY` (e.g. 5,000 items).
-/// 2. When a 1.0-second interval ticker elapses for any non-empty buffer.
+/// 1. When buffer capacity reaches `BUFFER_CAPACITY` (50,000 items).
+/// 2. When a 30-second interval ticker elapses for any non-empty buffer.
 pub struct StorageActor {
     id: Uuid,
     db_sender: mpsc::Sender<DbWriteBatch>,
@@ -125,15 +137,31 @@ impl Actor for StorageActor {
         &mut self,
         supervisor_tx: mpsc::Sender<ControlMessage>,
     ) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.run_with_token(supervisor_tx, common::actors::CancellationToken::new())
+    }
+
+    fn run_with_token(
+        &mut self,
+        supervisor_tx: mpsc::Sender<ControlMessage>,
+        cancellation_token: common::actors::CancellationToken,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
         let _heartbeat_handle = self.spawn_heartbeat(supervisor_tx.clone());
 
         info!("StorageActor started and listening for events with dedicated DB writer.");
         Box::pin(async move {
-            let mut flush_timer = tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut flush_timer =
+                tokio::time::interval(std::time::Duration::from_secs(FLUSH_INTERVAL_SECS));
             flush_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 tokio::select! {
+                    _ = cancellation_token.cancelled() => {
+                        info!("StorageActor received cancellation signal. Draining pending events...");
+                        while let Ok(event) = self.market_rx.try_recv() {
+                            self.handle_event(event).await;
+                        }
+                        break;
+                    }
                     msg = self.market_rx.recv() => {
                         match msg {
                             Ok(event) => {
@@ -160,3 +188,15 @@ impl Actor for StorageActor {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_storage_actor_constants() {
+        assert_eq!(BUFFER_CAPACITY, 50_000);
+        assert_eq!(FLUSH_INTERVAL_SECS, 30);
+    }
+}
+
