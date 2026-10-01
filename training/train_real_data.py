@@ -1,3 +1,12 @@
+"""
+High-Performance Model Training Pipeline for Binance Crypto Trading Appliance.
+
+Ingests daily 24-hour UTC SQLite archives (`crypto_YYYY_MM_DD.sql.zst`),
+calculates microstructure features (RSI, OBI, TFI, Volatility), labels data
+using the Triple Barrier Method, trains a PyTorch deep network, and exports
+optimized ONNX models for edge deployment on RISC-V.
+"""
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -322,15 +331,35 @@ def export_onnx(model, path="models/strategy.onnx"):
     )
     print("Success! Model exported.")
 
+def find_daily_archives(data_dir="sqlitedata/archived"):
+    """
+    Discovers all daily 24-hour UTC archives (.sql.zst or .sql.zstd) in data_dir,
+    returning them sorted chronologically by filename.
+    """
+    if not os.path.exists(data_dir):
+        return []
+    archives = []
+    for f in os.listdir(data_dir):
+        if f.startswith("crypto_") and (f.endswith(".sql.zst") or f.endswith(".sql.zstd")):
+            archives.append(os.path.join(data_dir, f))
+    return sorted(archives)
+
 # ==========================================
 # Main Execution
 # ==========================================
 if __name__ == "__main__":
-    zstd_file_path = os.getenv("COLLECTED_DB_PATH", "collected_data.sql.zstd")
+    zstd_file_path = os.getenv("COLLECTED_DB_PATH")
+    if not zstd_file_path:
+        daily_files = find_daily_archives()
+        if daily_files:
+            zstd_file_path = daily_files[-1]
+            print(f"Auto-detected most recent daily archive: {zstd_file_path}")
+        else:
+            zstd_file_path = "collected_data.sql.zstd"
     
     if not os.path.exists(zstd_file_path):
         print(f"File not found: {zstd_file_path}")
-        print("Please set COLLECTED_DB_PATH or place 'collected_data.sql.zstd' in this directory.")
+        print("Please set COLLECTED_DB_PATH or place 'crypto_YYYY_MM_DD.sql.zst' in 'sqlitedata/archived/'.")
     else:
         decompressed_db_path = load_and_decompress_db(zstd_file_path)
 
