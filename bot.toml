@@ -1,3 +1,8 @@
+# Configuration defaults (non-secret).
+# Active runtime config currently comes from `.env` / process environment variables.
+# Precedence (planned full bot.toml wiring in M3-M5):
+#   Process Env > .env > bot.toml > Compiled Defaults
+
 [sys_paths]
 workdir = "./"
 utils = "./utils"
