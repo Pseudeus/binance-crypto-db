@@ -4,7 +4,7 @@ set -e
 echo "Installing systemd services..."
 
 # Build release if not exists
-if [ ! -f target/release/binance-crypto-db ]; then
+if [ ! -f target/release/bot ]; then
     echo "Compiling release binary..."
     cargo build --release
 fi
