@@ -9,12 +9,10 @@ license.workspace = true
 
 [dependencies]
 common = { workspace = true }
-market_data = { workspace = true }
 
 tract-onnx = { workspace = true }
 ndarray = { workspace = true }
 ta = { workspace = true }
-polars = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

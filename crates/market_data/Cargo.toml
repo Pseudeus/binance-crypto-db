@@ -9,7 +9,6 @@ license.workspace = true
 
 [dependencies]
 common = { workspace = true }
-storage = { workspace = true }
 
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }

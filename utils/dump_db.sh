@@ -73,7 +73,12 @@ DB_FILE="$2"
 
 # --- Step 2: Dependency Check ---
 log_info "Checking system dependencies..."
-for cmd in sqlite3 zstd rclone; do
+REQUIRED_CMDS="sqlite3 zstd"
+if [ "${SKIP_UPLOAD:-0}" -ne 1 ]; then
+    REQUIRED_CMDS="$REQUIRED_CMDS rclone"
+fi
+
+for cmd in $REQUIRED_CMDS; do
     if ! command -v "$cmd" &> /dev/null; then
         log_error "Missing dependency: '$cmd' is not installed."
         exit $E_DEPENDENCY
@@ -110,11 +115,11 @@ OUTPUT_SQL="$WORKING_DIR/$ARCHIVED_DB_DIR/$DB_FILE_NAME.sql"
 FINAL_ARCHIVE="$WORKING_DIR/$ARCHIVED_DB_DIR/$DB_FILE_NAME.sql.zst"
 
 # --- Step 4: Database Dump ---
-log_info "Dumping database '$DB_FILE'..."
+log_info "Dumping database '$DB_FILE' with priority throttling (nice -n 19, ionice -c 3)..."
 log_info "Source: $DB_PATH"
 log_info "Target: $OUTPUT_SQL"
 
-if ! sqlite3 "$DB_PATH" .dump > "$OUTPUT_SQL"; then
+if ! nice -n 19 ionice -c 3 sqlite3 "$DB_PATH" .dump > "$OUTPUT_SQL"; then
     log_error "sqlite3 dump failed."
     exit $E_DUMP_FAILED
 fi
@@ -123,13 +128,13 @@ dump_size=$(du -h "$OUTPUT_SQL" | cut -f1)
 log_info "Dump created successfully. Size: $dump_size"
 
 # --- Step 5: Compression ---
-log_info "Compressing dump with zstd..."
+log_info "Compressing dump with zstd (throttled to max 4 threads, nice -n 19, ionice -c 3)..."
 
 # -f: overwrite output
 # --rm: remove source file (SQL) after successful compression
-# -T0: use all available cores
+# -T4: cap threads to 4 to preserve CPU headroom on 8-core RISC-V Orange Pi RV2
 # -12: compression level 12 (balanced)
-if ! zstd -f --rm -T0 -12 -o "$FINAL_ARCHIVE" "$OUTPUT_SQL" > /dev/null 2>&1; then
+if ! nice -n 19 ionice -c 3 zstd -f --rm -T4 -12 -o "$FINAL_ARCHIVE" "$OUTPUT_SQL" > /dev/null 2>&1; then
     log_error "zstd compression failed."
     exit $E_COMPRESS_FAILED
 fi
@@ -144,16 +149,19 @@ log_info "Compression complete. Archive: $FINAL_ARCHIVE (Size: $archive_size)"
 
 # --- Step 6: Upload ---
 REMOTE_DEST="my_drive:orange_pi_db_backups"
-log_info "Uploading to remote storage: $REMOTE_DEST"
-
-# rclone output is captured to avoid cluttering logs unless it fails,
-# or we can let it pass through if VERBOSE is needed.
-# Here we use -v and let it write to stderr (rclone default for logs) so Rust can capture it.
-if ! rclone copy --update -v "$FINAL_ARCHIVE" "$REMOTE_DEST"; then
-    log_error "rclone upload failed."
-    exit $E_UPLOAD_FAILED
+if [ "${SKIP_UPLOAD:-0}" -eq 1 ]; then
+    log_info "Skipping remote upload (SKIP_UPLOAD=1)."
+else
+    log_info "Uploading to remote storage with priority throttling: $REMOTE_DEST"
+    # rclone output is captured to avoid cluttering logs unless it fails,
+    # or we can let it pass through if VERBOSE is needed.
+    # Here we use -v and let it write to stderr (rclone default for logs) so Rust can capture it.
+    if ! nice -n 19 ionice -c 3 rclone copy --update -v "$FINAL_ARCHIVE" "$REMOTE_DEST"; then
+        log_error "rclone upload failed."
+        exit $E_UPLOAD_FAILED
+    fi
+    log_info "Upload successful."
 fi
-log_info "Upload successful."
 
 # --- Step 7: Archiving Original ---
 log_info "Moving processed database to backup folder..."

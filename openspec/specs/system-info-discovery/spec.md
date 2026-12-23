@@ -1,6 +1,9 @@
 # system-info-discovery Specification
+## Purpose
 
-## ADDED Requirements
+Allows remote query of host system network addressing.
+
+## Requirements
 
 ### Requirement: Local IP Retrieval
 The system SHALL retrieve the primary local IP address of the host machine by attempting a non-blocking UDP connection to a well-known public IP (e.g., 8.8.8.8).

@@ -110,14 +110,32 @@ To handle high-frequency data without bloating the disk or blocking the hot path
 *   **Serialization:** `serde`, `serde_json`
 *   **Training (Offline):** Python, PyTorch, AMD ROCm
 
+## ⚙️ Configuration Precedence
+
+Configuration follows this precedence order (highest to lowest):
+
+1. **Process Environment Variables**
+2. **`.env` file** (loaded via `dotenvy` at startup; active runtime source today)
+3. **`bot.toml`** (non-secret static defaults; full wiring planned in M3–M5)
+4. **Compiled Defaults**
+
+Active environment variables:
+- Paths & logging: `WORKDIR`, `UTILS`, `RUST_LOG`
+- Binance API: `BINANCE_API_KEY`, `BINANCE_SECRET_KEY`, `BINANCE_BASE_URL`
+- Strategy & inference: `RISK_FACTOR`, `RISK_CEILING`, `DEFAULT_FEE_RATE`, `MARGIN_OF_SAFETY`, `MODEL_PATH`
+- Telegram notifications: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
+
 ## 🚧 Status & Roadmap
 
-**Current Status:** Alpha (Live Testing)
+**Current Status:** Alpha (Migrating to **Option B: Dedicated Feed-Handler + Local UDS IPC** — see [ROADMAP.md](ROADMAP.md))
 *   ✅ Real-time WebSocket ingestion (Zero-copy)
 *   ✅ On-device ONNX inference
 *   ✅ Live order execution (Spot Market)
 *   ✅ Self-healing Supervisor System
 *   ✅ Automatic Data Rotation & Backup
+
+**Active Migration (`v0.2.0`):**
+See [ROADMAP.md](ROADMAP.md) and the [v0.2.0 milestone](https://github.com/Pseudeus/binance-crypto-db/milestone/1) for the multi-service RV2 appliance separation (`binance-feed`, `binance-recorder`, `binance-trader`, `binance-backup.timer`, `binance-ops` + `binance-ctl`, and `binance-replay`).
 
 **Future Work:**
 *   **Advanced Models:** Transition from FFN to LSTM/GRU for time-series memory.

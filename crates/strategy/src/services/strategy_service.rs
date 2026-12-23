@@ -1,11 +1,8 @@
 use crate::inference::{InferenceEngine, InferenceResult};
-use crate::services::balance_store::BalanceStore;
+use crate::services::balance_store::{BalanceStore, CommissionProvider, CommissionRates};
 use crate::services::indicators;
 use crate::services::risk_calculator::RiskCalculator;
-use common::models::{
-    AccountUpdate, AggTradeInsert, Bps, ExecutionReport, MarketEvent, OrderBookInsert, Price,
-    Quantity, TradeSignal, Usdt,
-};
+use common::models::{AggTradeInsert, Bps, MarketEvent, OrderBookInsert, Price, TradeSignal, Usdt};
 use futures_util::future::BoxFuture;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,10 +12,9 @@ use ta::indicators::{
 };
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
-use anyhow::bail;
 use common::actors::{Actor, ActorType, ControlMessage};
 
 struct SymbolState {
@@ -32,16 +28,21 @@ struct SymbolState {
 }
 
 impl SymbolState {
-    fn new() -> Self {
-        Self {
-            rsi: RelativeStrengthIndex::new(14).unwrap(),
-            bb: BollingerBands::new(20, 2.0).unwrap(),
-            std_dev: StandardDeviation::new(20).unwrap(),
-            buy_vol_ema: ExponentialMovingAverage::new(100).unwrap(),
-            sell_vol_ema: ExponentialMovingAverage::new(100).unwrap(),
+    fn try_new() -> anyhow::Result<Self> {
+        Ok(Self {
+            rsi: RelativeStrengthIndex::new(14)
+                .map_err(|e| anyhow::anyhow!("Failed to initialize RSI indicator: {}", e))?,
+            bb: BollingerBands::new(20, 2.0)
+                .map_err(|e| anyhow::anyhow!("Failed to initialize BollingerBands indicator: {}", e))?,
+            std_dev: StandardDeviation::new(20)
+                .map_err(|e| anyhow::anyhow!("Failed to initialize StandardDeviation indicator: {}", e))?,
+            buy_vol_ema: ExponentialMovingAverage::new(100)
+                .map_err(|e| anyhow::anyhow!("Failed to initialize buy volume EMA: {}", e))?,
+            sell_vol_ema: ExponentialMovingAverage::new(100)
+                .map_err(|e| anyhow::anyhow!("Failed to initialize sell volume EMA: {}", e))?,
             order_book_imbalance: 0.0,
             has_position: false,
-        }
+        })
     }
 }
 
@@ -63,21 +64,22 @@ pub struct StrategyService {
     risk_calculator: RiskCalculator,
     default_fee_rate: f64,
     margin_of_safety: f64,
+    commission_provider: Option<Arc<dyn CommissionProvider>>,
     notification_tx: Option<broadcast::Sender<String>>,
     execution_tx: Option<broadcast::Sender<TradeSignal>>,
     market_rx: broadcast::Receiver<Arc<MarketEvent>>,
 }
 
 impl StrategyService {
-    pub fn new(
+    pub fn try_new(
         symbols: &[&str],
         _window_size: usize,
         model_path: &str,
         market_rx: broadcast::Receiver<Arc<MarketEvent>>,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let mut states = HashMap::new();
         for s in symbols {
-            states.insert(s.to_lowercase(), SymbolState::new());
+            states.insert(s.to_lowercase(), SymbolState::try_new()?);
         }
 
         let engine = InferenceEngine::new(model_path);
@@ -99,7 +101,7 @@ impl StrategyService {
             .parse::<f64>()
             .unwrap_or(0.0005);
 
-        Self {
+        Ok(Self {
             id: Uuid::new_v4(),
             states,
             engine,
@@ -107,10 +109,22 @@ impl StrategyService {
             risk_calculator: RiskCalculator::new(risk_factor, risk_ceiling),
             default_fee_rate,
             margin_of_safety,
+            commission_provider: None,
             notification_tx: None,
             execution_tx: None,
             market_rx,
-        }
+        })
+    }
+
+    pub fn with_commission_provider(mut self, provider: Arc<dyn CommissionProvider>) -> Self {
+        self.commission_provider = Some(provider);
+        self
+    }
+
+    pub fn with_initial_commissions(mut self, rates: CommissionRates) -> Self {
+        self.balance_store
+            .set_commissions(rates.maker_bps, rates.taker_bps);
+        self
     }
 
     pub fn with_notifier(mut self, tx: broadcast::Sender<String>) -> Self {
@@ -142,13 +156,14 @@ impl Actor for StrategyService {
         info!("Starting Strategy Engine for {} symbols", self.states.len());
 
         Box::pin(async move {
-            let client = market_data::remote::BinanceClient::new();
-            match client.get_account().await {
-                Ok(info) => {
-                    self.balance_store
-                        .set_commissions(info.maker_commission, info.taker_commission);
+            if let Some(ref provider) = self.commission_provider {
+                match provider.fetch_commissions().await {
+                    Ok(rates) => {
+                        self.balance_store
+                            .set_commissions(rates.maker_bps, rates.taker_bps);
+                    }
+                    Err(e) => warn!("Failed to fetch initial commissions: {}", e),
                 }
-                Err(e) => warn!("Failed to fetch initial commissions: {}", e),
             }
 
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -360,5 +375,85 @@ impl StrategyService {
                 symbol
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockCommissionProvider {
+        result: Result<CommissionRates, String>,
+    }
+
+    impl CommissionProvider for MockCommissionProvider {
+        fn fetch_commissions(&self) -> BoxFuture<'_, anyhow::Result<CommissionRates>> {
+            let res = self.result.clone();
+            Box::pin(async move { res.map_err(|e| anyhow::anyhow!("{}", e)) })
+        }
+    }
+
+    #[test]
+    fn test_symbol_state_try_new_succeeds() {
+        assert!(SymbolState::try_new().is_ok());
+    }
+
+    #[test]
+    fn test_strategy_service_with_initial_commissions() {
+        let (_tx, rx) = broadcast::channel::<Arc<MarketEvent>>(8);
+        let svc = StrategyService::try_new(&["btcusdt"], 100, "nonexistent-model.onnx", rx)
+            .expect("StrategyService::try_new should succeed")
+            .with_initial_commissions(CommissionRates {
+                maker_bps: 7.5,
+                taker_bps: 10.0,
+            });
+
+        assert_eq!(svc.balance_store.get_maker_fee(), 7.5);
+        assert_eq!(svc.balance_store.get_taker_fee(), 10.0);
+    }
+
+    #[tokio::test]
+    async fn test_strategy_service_injected_commission_provider_ok() {
+        let (market_tx, market_rx) = broadcast::channel::<Arc<MarketEvent>>(8);
+        let (sup_tx, _sup_rx) = mpsc::channel::<ControlMessage>(8);
+
+        let provider = Arc::new(MockCommissionProvider {
+            result: Ok(CommissionRates {
+                maker_bps: 2.0,
+                taker_bps: 4.0,
+            }),
+        });
+
+        let mut svc =
+            StrategyService::try_new(&["btcusdt"], 100, "nonexistent-model.onnx", market_rx)
+                .expect("StrategyService::try_new should succeed")
+                .with_commission_provider(provider);
+
+        drop(market_tx);
+        let res = svc.run(sup_tx).await;
+        assert!(res.is_ok());
+        assert_eq!(svc.balance_store.get_maker_fee(), 2.0);
+        assert_eq!(svc.balance_store.get_taker_fee(), 4.0);
+    }
+
+    #[tokio::test]
+    async fn test_strategy_service_injected_commission_provider_err_falls_back() {
+        let (market_tx, market_rx) = broadcast::channel::<Arc<MarketEvent>>(8);
+        let (sup_tx, _sup_rx) = mpsc::channel::<ControlMessage>(8);
+
+        let provider = Arc::new(MockCommissionProvider {
+            result: Err("simulated network failure".to_string()),
+        });
+
+        let mut svc =
+            StrategyService::try_new(&["btcusdt"], 100, "nonexistent-model.onnx", market_rx)
+                .expect("StrategyService::try_new should succeed")
+                .with_commission_provider(provider);
+
+        drop(market_tx);
+        let res = svc.run(sup_tx).await;
+        assert!(res.is_ok());
+        assert_eq!(svc.balance_store.get_maker_fee(), 0.0);
+        assert_eq!(svc.balance_store.get_taker_fee(), 0.0);
     }
 }

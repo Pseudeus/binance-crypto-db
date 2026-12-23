@@ -1,14 +1,14 @@
 use dotenvy::dotenv;
+use mimalloc::MiMalloc;
 use std::{env, sync::Arc};
-use storage::db::RotatingPool;
+use storage::db::DbWriterHandle;
 use tokio::sync::broadcast;
-use tracing::debug;
+use tracing::{debug, error, info};
 
 use common::actors::ActorType;
 use common::logger;
 use market_data::services::futures_stream_service::FuturesStreamActor;
 use market_data::services::public_stream_service::PublicStreamActor;
-use market_data::services::user_stream_service::UserStreamActor;
 use storage::actors::storage_actor::StorageActor;
 
 use crate::actors::supervisor::Supervisor;
@@ -24,6 +24,9 @@ const SYMBOLS: &[&str; 15] = &[
     "xrpusdt", "adausdt", "dotusdt",
 ];
 
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     logger::setup_logger();
@@ -34,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
     let supervisor_tx = supervisor.sender();
 
     let data_folder = env::var("WORKDIR")?;
-    let data_manager = Arc::new(RotatingPool::new(data_folder, supervisor_tx).await?);
+    let db_writer = DbWriterHandle::spawn(data_folder, supervisor_tx)?;
 
     let (market_tx, _) = broadcast::channel::<Arc<common::models::MarketEvent>>(10_000);
 
@@ -58,13 +61,13 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // --- Centralized Storage Actor ---
-    let dm_for_storage = data_manager.clone();
+    let db_sender = db_writer.sender();
     let rx_for_storage = market_tx.subscribe();
     supervisor.register_actor(
         ActorType::StorageActor,
         Box::new(move || {
             Box::new(StorageActor::new(
-                dm_for_storage.clone(),
+                db_sender.clone(),
                 rx_for_storage.resubscribe(),
             ))
         }),
@@ -91,16 +94,23 @@ async fn main() -> anyhow::Result<()> {
     // let notify_tx_for_strat = notify_tx.clone();
     // let model_path_strat = model_path.clone();
 
+    // let commission_provider = Arc::new(
+    //     services::commission_provider::BinanceCommissionProvider::new(
+    //         market_data::remote::BinanceClient::new(),
+    //     ),
+    // );
     // supervisor.register_actor(
     //     ActorType::StrategyActor,
     //     Box::new(move || {
     //         Box::new(
-    //             strategy::services::strategy_service::StrategyService::new(
+    //             strategy::services::strategy_service::StrategyService::try_new(
     //                 SYMBOLS,
     //                 100,
     //                 &model_path_strat,
     //                 market_rx_for_strat.subscribe(),
     //             )
+    //             .expect("Failed to initialize StrategyService indicators")
+    //             .with_commission_provider(commission_provider.clone())
     //             .with_notifier(notify_tx_for_strat.clone())
     //             .with_executor(exec_tx_for_strat.clone()),
     //         )
@@ -118,5 +128,14 @@ async fn main() -> anyhow::Result<()> {
     );
 
     supervisor.start().await;
+    drop(supervisor);
+
+    info!("Supervisor stopped. Awaiting DbWriter persistence completion and WAL truncation...");
+    if let Err(e) = db_writer.join() {
+        error!("Error joining DbWriter thread: {:?}", e);
+    } else {
+        info!("DbWriter thread joined cleanly. Database persistence complete.");
+    }
+    info!("Graceful shutdown complete. Exiting.");
     Ok(())
 }

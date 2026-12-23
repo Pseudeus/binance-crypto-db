@@ -1,5 +1,19 @@
+use futures_util::future::BoxFuture;
 use std::collections::HashMap;
 use tracing::info;
+
+/// Exchange maker/taker commission rates expressed in basis points (bps).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CommissionRates {
+    pub maker_bps: f64,
+    pub taker_bps: f64,
+}
+
+/// Dependency-injected source for initial exchange commission rates.
+/// Keeps `strategy` decoupled from HTTP/exchange clients in `market_data`.
+pub trait CommissionProvider: Send + Sync {
+    fn fetch_commissions(&self) -> BoxFuture<'_, anyhow::Result<CommissionRates>>;
+}
 
 pub struct BalanceStore {
     balances: HashMap<String, f64>,

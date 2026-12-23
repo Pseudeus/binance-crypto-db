@@ -8,7 +8,7 @@ use futures_util::future::BoxFuture;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::remote::{
@@ -43,39 +43,53 @@ impl PublicStreamActor {
     }
 
     fn parse_websocket_message(json_input: &str) -> Result<MarketEvent, anyhow::Error> {
-        use serde::Deserialize;
         use serde_json::Value;
 
-        #[derive(Deserialize)]
-        struct RawStreamEvent {
-            stream: String,
-            data: Value,
-        }
+        let parsed_val: Value = serde_json::from_str(json_input)?;
+        let (stream_name, data_val) = if let (Some(stream), Some(data)) = (
+            parsed_val.get("stream").and_then(|v| v.as_str()),
+            parsed_val.get("data"),
+        ) {
+            (stream.to_string(), data.clone())
+        } else if let Some(e) = parsed_val.get("e").and_then(|v| v.as_str()) {
+            let symbol = parsed_val
+                .get("s")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let stream = match e {
+                "aggTrade" => format!("{}@aggTrade", symbol),
+                "depthUpdate" => format!("{}@depth5", symbol),
+                "kline" => format!("{}@kline_1s", symbol),
+                _ => anyhow::bail!("Unknown public stream event type: {}", e),
+            };
+            (stream, parsed_val.clone())
+        } else {
+            anyhow::bail!("Missing stream or event type in public stream message");
+        };
 
-        let raw_event: RawStreamEvent = serde_json::from_str(json_input)?;
-
-        if raw_event.stream.ends_with("@aggTrade") {
-            let specific_data = serde_json::from_value::<AggTradeEvent>(raw_event.data)?;
+        if stream_name.ends_with("@aggTrade") {
+            let specific_data = serde_json::from_value::<AggTradeEvent>(data_val)?;
             return Ok(MarketEvent::AggTrade(
                 AggTradeCombinedEvent {
                     data: specific_data,
                 }
                 .to_insertable()?,
             ));
-        } else if raw_event.stream.ends_with("@depth5") {
-            let specific_data = serde_json::from_value::<DepthPayload>(raw_event.data)?;
+        } else if stream_name.ends_with("@depth5") || stream_name.contains("@depth") {
+            let specific_data = serde_json::from_value::<DepthPayload>(data_val)?;
             return Ok(MarketEvent::OrderBook(
                 OrderBookCombinedEvent {
-                    stream: raw_event.stream,
+                    stream: stream_name,
                     data: specific_data,
                 }
                 .to_insertable()?,
             ));
-        } else if raw_event.stream.contains("@kline") {
-            let specific_data = serde_json::from_value::<KlineDataCombinedEvent>(raw_event.data)?;
+        } else if stream_name.contains("@kline") {
+            let specific_data = serde_json::from_value::<KlineDataCombinedEvent>(data_val)?;
             return Ok(MarketEvent::Kline(specific_data.to_insertable()?));
         } else {
-            anyhow::bail!("Unknown public stream data: {}", raw_event.stream);
+            anyhow::bail!("Unknown public stream data: {}", stream_name);
         }
     }
 }
@@ -92,6 +106,14 @@ impl Actor for PublicStreamActor {
     fn run(
         &mut self,
         supervisor_tx: mpsc::Sender<ControlMessage>,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.run_with_token(supervisor_tx, common::actors::CancellationToken::new())
+    }
+
+    fn run_with_token(
+        &mut self,
+        supervisor_tx: mpsc::Sender<ControlMessage>,
+        cancellation_token: common::actors::CancellationToken,
     ) -> BoxFuture<'_, anyhow::Result<()>> {
         let _heartbeat_handle = self.spawn_heartbeat(supervisor_tx.clone());
 
@@ -111,46 +133,78 @@ impl Actor for PublicStreamActor {
         info!("PublicStreamActor connecting to: {}", url);
 
         Box::pin(async move {
-            loop {
-                match tokio_tungstenite::connect_async(&url).await {
-                    Ok((ws_stream, _)) => {
-                        let (mut _write, mut read) = ws_stream.split();
+            use futures_util::SinkExt;
 
-                        while let Some(msg) = read.next().await {
-                            match msg {
-                                Ok(Message::Text(ref text)) => {
-                                    match Self::parse_websocket_message(text) {
-                                        Ok(event) => {
-                                            let _ = self.market_tx.send(Arc::new(event));
+            loop {
+                if cancellation_token.is_cancelled() {
+                    info!("PublicStreamActor exiting: cancellation requested");
+                    break;
+                }
+
+                tokio::select! {
+                    _ = cancellation_token.cancelled() => {
+                        info!("PublicStreamActor cancelled while connecting.");
+                        break;
+                    }
+                    connect_res = tokio_tungstenite::connect_async(&url) => {
+                        match connect_res {
+                            Ok((ws_stream, _)) => {
+                                let (mut write, mut read) = ws_stream.split();
+
+                                loop {
+                                    tokio::select! {
+                                        _ = cancellation_token.cancelled() => {
+                                            info!("PublicStreamActor shutting down: sending WebSocket Close frame...");
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(1500),
+                                                write.send(Message::Close(None)),
+                                            ).await;
+                                            return Ok(());
                                         }
-                                        Err(e) => {
-                                            warn!("Parse error in PublicStreamActor: {}", e);
-                                            continue;
+                                        msg = read.next() => {
+                                            match msg {
+                                                Some(Ok(Message::Text(ref text))) => {
+                                                    match Self::parse_websocket_message(text) {
+                                                        Ok(event) => {
+                                                            let _ = self.market_tx.send(Arc::new(event));
+                                                        }
+                                                        Err(e) => {
+                                                            warn!("Parse error in PublicStreamActor: {}", e);
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
+                                                Some(Ok(Message::Ping(_))) => {}
+                                                Some(Ok(Message::Close(_))) => break,
+                                                Some(Err(e)) => {
+                                                    error!("WebSocket error in PublicStreamActor: {}", e);
+                                                    break;
+                                                }
+                                                None => break,
+                                                _ => continue,
+                                            }
                                         }
                                     }
                                 }
-                                Ok(Message::Ping(_)) => {
-                                    // Tungstenite handles pong automatically if we use the right API,
-                                    // but here we are just reading.
+                            }
+                            Err(e) => {
+                                error!(
+                                    "PublicStreamActor connection failed: {}. Retrying in 5s...",
+                                    e
+                                );
+                                tokio::select! {
+                                    _ = cancellation_token.cancelled() => {
+                                        info!("PublicStreamActor cancelled during reconnect delay.");
+                                        break;
+                                    }
+                                    _ = time::sleep(Duration::from_secs(5)) => {}
                                 }
-                                Ok(Message::Close(_)) => break,
-                                Err(e) => {
-                                    error!("WebSocket error in PublicStreamActor: {}", e);
-                                    break;
-                                }
-                                _ => continue,
                             }
                         }
                     }
-                    Err(e) => {
-                        error!(
-                            "PublicStreamActor connection failed: {}. Retrying in 5s...",
-                            e
-                        );
-                        time::sleep(Duration::from_secs(5)).await;
-                    }
                 }
             }
+            Ok(())
         })
     }
 }
@@ -158,7 +212,6 @@ impl Actor for PublicStreamActor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_tungstenite::tungstenite::Message;
 
     /// Mock stream messages for testing PublicStreamActor parsing
     const MOCK_AGG_TRADE: &str = r#"{
@@ -173,22 +226,18 @@ mod tests {
     }"#;
 
     const MOCK_ORDER_BOOK: &str = r#"{
-        "e": "depthUpdate",
-        "E": 1234567890000,
-        "s": "BTCUSDT",
-        "u": 123456,
-        "p": [
-            ["100.00", "10.5"],
-            ["100.01", "5.2"]
-        ],
-        "b": [
-            ["100.02", "20.0"],
-            ["100.03", "15.5"]
-        ],
-        "a": [
-            ["100.00", "10.5"],
-            ["100.01", "5.2"]
-        ]
+        "stream": "btcusdt@depth5",
+        "data": {
+            "lastUpdateId": 123456,
+            "bids": [
+                ["100.02", "20.0"],
+                ["100.03", "15.5"]
+            ],
+            "asks": [
+                ["100.00", "10.5"],
+                ["100.01", "5.2"]
+            ]
+        }
     }"#;
 
     const MOCK_KLINE: &str = r#"{
@@ -207,7 +256,7 @@ mod tests {
             "n": 100,
             "x": true,
             "q": "100500.0",
-            "V": 1000,
+            "V": "1000.0",
             "Q": "100500.0",
             "FO": "0",
             "r": "0.10"
@@ -245,5 +294,19 @@ mod tests {
 
         let result = PublicStreamActor::parse_websocket_message(unknown);
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_public_stream_actor_exits_on_cancellation() {
+        use common::actors::CancellationToken;
+
+        let (market_tx, _) = tokio::sync::broadcast::channel(10);
+        let mut actor = PublicStreamActor::new(&["btcusdt"], market_tx);
+        let cancel = CancellationToken::new();
+        cancel.cancel(); // Pre-cancel
+
+        let (supervisor_tx, _) = tokio::sync::mpsc::channel(1);
+        let res = actor.run_with_token(supervisor_tx, cancel).await;
+        assert!(res.is_ok(), "Actor should exit Ok(()) on cancellation");
     }
 }

@@ -63,46 +63,62 @@ impl Actor for TelegramService {
         &mut self,
         supervisor_tx: mpsc::Sender<ControlMessage>,
     ) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.run_with_token(supervisor_tx, common::actors::CancellationToken::new())
+    }
+
+    fn run_with_token(
+        &mut self,
+        supervisor_tx: mpsc::Sender<ControlMessage>,
+        cancellation_token: common::actors::CancellationToken,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
         let _heartbeat_handle = self.spawn_heartbeat(supervisor_tx.clone());
         info!("Starting Telegram Notification Service");
 
         let bot_clone = self.bot.clone();
         let target_chat_id = self.chat_id;
         let mut rx = self.rx.resubscribe();
+        let cancel_notify = cancellation_token.clone();
 
         // Notification Task
         let notification_handle = tokio::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(msg) => {
-                        if let Err(e) = bot_clone.send_message(target_chat_id, msg).await {
-                            match e {
-                                teloxide::RequestError::Api(api_err) => {
-                                    error!(
-                                        "Telegram API Error: {} (Are you sure the bot is started and not blocked?)",
-                                        api_err
-                                    );
+                tokio::select! {
+                    _ = cancel_notify.cancelled() => {
+                        info!("Telegram notification task received cancellation signal.");
+                        break;
+                    }
+                    msg_res = rx.recv() => {
+                        match msg_res {
+                            Ok(msg) => {
+                                if let Err(e) = bot_clone.send_message(target_chat_id, msg).await {
+                                    match e {
+                                        teloxide::RequestError::Api(api_err) => {
+                                            error!(
+                                                "Telegram API Error: {} (Are you sure the bot is started and not blocked?)",
+                                                api_err
+                                            );
+                                        }
+                                        _ => error!("Failed to send Telegram message: {}", e),
+                                    }
                                 }
-                                _ => error!("Failed to send Telegram message: {}", e),
+                            }
+                            Err(broadcast::error::RecvError::Lagged(n)) => {
+                                error!("Telegram service lagged behind. Missed {} messages.", n);
+                            }
+                            Err(_) => {
+                                info!("Telegram notification channel closed. Stopping notification task.");
+                                break;
                             }
                         }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        error!("Telegram service lagged behind. Missed {} messages.", n);
-                    }
-                    Err(_) => {
-                        info!("Telegram notification channel closed. Stopping notification task.");
-                        break;
                     }
                 }
             }
         });
 
-        // Command Task
+        // Command Dispatcher (with Ctrl+C handler explicitly disabled)
         let bot = self.bot.clone();
         Box::pin(async move {
-            let command_task = Command::repl(
-                bot,
+            let handler = Update::filter_message().filter_command::<Command>().endpoint(
                 |bot: Bot, msg: Message, cmd: Command| async move {
                     match cmd {
                         Command::Help => {
@@ -126,19 +142,28 @@ impl Actor for TelegramService {
                             bot.send_message(msg.chat.id, response).await?;
                         }
                         Command::Start => {
-                            bot.send_message(msg.chat.id, "Welcome to the Binance Bot! Use /id to get your chat ID for configuration.").await?;
+                            bot.send_message(
+                                msg.chat.id,
+                                "Welcome to the Binance Bot! Use /id to get your chat ID for configuration.",
+                            )
+                            .await?;
                         }
                     };
-                    Ok(())
+                    Ok::<(), teloxide::RequestError>(())
                 },
             );
 
+            let mut dispatcher = Dispatcher::builder(bot, handler).build();
+
             tokio::select! {
+                _ = cancellation_token.cancelled() => {
+                    info!("TelegramService received cancellation signal. Stopping dispatcher.");
+                }
                 _ = notification_handle => {
                     info!("Notification task finished.");
                 }
-                _ = command_task => {
-                    info!("Command task finished.");
+                _ = dispatcher.dispatch() => {
+                    info!("Telegram command dispatcher finished.");
                 }
             }
 
@@ -212,5 +237,22 @@ mod tests {
         assert!(!ip.is_empty());
         // Basic check for IP format (at least one dot)
         assert!(ip.contains('.'));
+    }
+
+    #[tokio::test]
+    async fn test_telegram_service_exits_on_cancellation() {
+        use common::actors::CancellationToken;
+        unsafe {
+            std::env::set_var("TELEGRAM_BOT_TOKEN", "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11");
+            std::env::set_var("TELEGRAM_CHAT_ID", "12345678");
+        }
+        let (_tx, rx) = tokio::sync::broadcast::channel(10);
+        let mut service = TelegramService::new(rx);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let (supervisor_tx, _) = tokio::sync::mpsc::channel(1);
+        let res = service.run_with_token(supervisor_tx, cancel).await;
+        assert!(res.is_ok(), "TelegramService should exit Ok(()) on cancellation");
     }
 }

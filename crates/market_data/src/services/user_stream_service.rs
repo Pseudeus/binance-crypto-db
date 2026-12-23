@@ -81,70 +81,112 @@ impl Actor for UserStreamActor {
         &mut self,
         supervisor_tx: mpsc::Sender<ControlMessage>,
     ) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.run_with_token(supervisor_tx, common::actors::CancellationToken::new())
+    }
+
+    fn run_with_token(
+        &mut self,
+        supervisor_tx: mpsc::Sender<ControlMessage>,
+        cancellation_token: common::actors::CancellationToken,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
         let _heartbeat_handle = self.spawn_heartbeat(supervisor_tx.clone());
 
         info!("Starting UserStreamActor Loop");
         Box::pin(async move {
             loop {
-                match self.client.get_listen_key().await {
-                    Ok(listen_key) => {
-                        let url = format!("wss://stream.binance.com:9443/ws/{}", listen_key);
-                        let mut refresh_interval = time::interval(Duration::from_secs(30 * 60)); // 30 mins
+                if cancellation_token.is_cancelled() {
+                    info!("UserStreamActor exiting: cancellation requested");
+                    break;
+                }
 
-                        match tokio_tungstenite::connect_async(&url).await {
-                            Ok((ws_stream, _)) => {
-                                info!("UserStreamActor connected");
-                                let (mut write, mut read) = ws_stream.split();
+                tokio::select! {
+                    _ = cancellation_token.cancelled() => {
+                        info!("UserStreamActor cancelled before fetching ListenKey.");
+                        break;
+                    }
+                    key_res = self.client.get_listen_key() => {
+                        match key_res {
+                            Ok(listen_key) => {
+                                let url = format!("wss://stream.binance.com:9443/ws/{}", listen_key);
+                                let mut refresh_interval = time::interval(Duration::from_secs(30 * 60)); // 30 mins
 
-                                loop {
-                                    tokio::select! {
-                                        msg = read.next() => {
-                                            match msg {
-                                                Some(Ok(Message::Text(text))) => {
-                                                    if let Ok(event) = Self::parse_user_stream_message(&text) {
-                                                        let _ = self.market_tx.send(Arc::new(event));
+                                match tokio_tungstenite::connect_async(&url).await {
+                                    Ok((ws_stream, _)) => {
+                                        info!("UserStreamActor connected");
+                                        let (mut write, mut read) = ws_stream.split();
+
+                                        loop {
+                                            tokio::select! {
+                                                _ = cancellation_token.cancelled() => {
+                                                    info!("UserStreamActor shutting down: sending WebSocket Close frame...");
+                                                    let _ = tokio::time::timeout(
+                                                        Duration::from_millis(1500),
+                                                        write.send(Message::Close(None)),
+                                                    ).await;
+                                                    return Ok(());
+                                                }
+                                                msg = read.next() => {
+                                                    match msg {
+                                                        Some(Ok(Message::Text(text))) => {
+                                                            if let Ok(event) = Self::parse_user_stream_message(&text) {
+                                                                let _ = self.market_tx.send(Arc::new(event));
+                                                            }
+                                                        }
+                                                        Some(Ok(Message::Ping(pg))) => {
+                                                            let _ = write.send(Message::Pong(pg)).await;
+                                                        }
+                                                        Some(Ok(Message::Close(_))) => break,
+                                                        Some(Err(e)) => {
+                                                            error!("UserStreamActor Error: {}", e);
+                                                            break;
+                                                        }
+                                                        None => break,
+                                                        _ => {}
                                                     }
                                                 }
-                                                Some(Ok(Message::Ping(pg))) => {
-                                                    let _ = write.send(Message::Pong(pg)).await;
+                                                _ = refresh_interval.tick() => {
+                                                    if let Err(e) = self.client.refresh_listen_key(&listen_key).await {
+                                                        error!("UserStreamActor failed to refresh ListenKey: {}", e);
+                                                        break;
+                                                    }
+                                                    info!("UserStreamActor ListenKey refreshed");
                                                 }
-                                                Some(Ok(Message::Close(_))) => break,
-                                                Some(Err(e)) => {
-                                                    error!("UserStreamActor Error: {}", e);
-                                                    break;
-                                                }
-                                                None => break,
-                                                _ => {}
                                             }
                                         }
-                                        _ = refresh_interval.tick() => {
-                                            if let Err(e) = self.client.refresh_listen_key(&listen_key).await {
-                                                error!("UserStreamActor failed to refresh ListenKey: {}", e);
+                                    }
+                                    Err(e) => {
+                                        error!(
+                                            "UserStreamActor connection failed: {}. Retrying in 5s...",
+                                            e
+                                        );
+                                        tokio::select! {
+                                            _ = cancellation_token.cancelled() => {
+                                                info!("UserStreamActor cancelled during reconnect delay.");
                                                 break;
                                             }
-                                            info!("UserStreamActor ListenKey refreshed");
+                                            _ = time::sleep(Duration::from_secs(5)) => {}
                                         }
                                     }
                                 }
                             }
                             Err(e) => {
                                 error!(
-                                    "UserStreamActor connection failed: {}. Retrying in 5s...",
+                                    "UserStreamActor failed to get ListenKey: {}. Retrying in 5s...",
                                     e
                                 );
-                                time::sleep(Duration::from_secs(5)).await;
+                                tokio::select! {
+                                    _ = cancellation_token.cancelled() => {
+                                        info!("UserStreamActor cancelled during ListenKey retry delay.");
+                                        break;
+                                    }
+                                    _ = time::sleep(Duration::from_secs(5)) => {}
+                                }
                             }
                         }
                     }
-                    Err(e) => {
-                        error!(
-                            "UserStreamActor failed to get ListenKey: {}. Retrying in 5s...",
-                            e
-                        );
-                        time::sleep(Duration::from_secs(5)).await;
-                    }
                 }
             }
+            Ok(())
         })
     }
 }
