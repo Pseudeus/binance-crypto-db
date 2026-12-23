@@ -39,7 +39,6 @@ rusqlite = { version = "0.33", features = ["bundled", "chrono"] }
 reqwest = { version = "0.12", features = ["json"] }
 futures-util = "0.3.31"
 tokio-tungstenite = { version = "0.28.0", features = ["native-tls-vendored"] }
-polars = { version = "0.44.0", features = ["lazy", "temporal", "default"] }
 tract-onnx = "0.22.0"
 ndarray = "0.17.1"
 ta = "0.5.0"

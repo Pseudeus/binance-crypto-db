@@ -94,16 +94,23 @@ async fn main() -> anyhow::Result<()> {
     // let notify_tx_for_strat = notify_tx.clone();
     // let model_path_strat = model_path.clone();
 
+    // let commission_provider = Arc::new(
+    //     services::commission_provider::BinanceCommissionProvider::new(
+    //         market_data::remote::BinanceClient::new(),
+    //     ),
+    // );
     // supervisor.register_actor(
     //     ActorType::StrategyActor,
     //     Box::new(move || {
     //         Box::new(
-    //             strategy::services::strategy_service::StrategyService::new(
+    //             strategy::services::strategy_service::StrategyService::try_new(
     //                 SYMBOLS,
     //                 100,
     //                 &model_path_strat,
     //                 market_rx_for_strat.subscribe(),
     //             )
+    //             .expect("Failed to initialize StrategyService indicators")
+    //             .with_commission_provider(commission_provider.clone())
     //             .with_notifier(notify_tx_for_strat.clone())
     //             .with_executor(exec_tx_for_strat.clone()),
     //         )
